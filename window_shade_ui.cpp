@@ -35,10 +35,10 @@ const int STEP_DELAY_MS = 5;
 const int CAMERA_INDEX = 0;
 
 // 1024 half-steps = 90 deg -> 4096 half-steps = 1 motor revolution.
-// 3 motor revolutions = 1 full fin rotation (360 deg) = 12288 half-steps.
+// 1 motor revolution = 1 full fin rotation (360 deg) = 4096 half-steps.
 const int HALF_STEPS_PER_MOTOR_REV = 4096;
-const int MOTOR_REVS_PER_FIN_REV = 3;
-const int HALF_STEPS_PER_FIN_REV = HALF_STEPS_PER_MOTOR_REV * MOTOR_REVS_PER_FIN_REV;  // 12288
+const int MOTOR_REVS_PER_FIN_REV = 1;
+const int HALF_STEPS_PER_FIN_REV = HALF_STEPS_PER_MOTOR_REV * MOTOR_REVS_PER_FIN_REV;  // 4096
 
 const unsigned MOTOR_PINS[MOTOR_COUNT][PINS_PER_MOTOR] = {
     {14, 15,  4,  5},  // Motor 1 (Top-Left)
