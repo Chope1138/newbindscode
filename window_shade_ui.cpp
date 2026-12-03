@@ -60,7 +60,7 @@ const int PHASES[PHASE_COUNT][PINS_PER_MOTOR] = {
 
 const int ALL_LOW[PINS_PER_MOTOR] = {0, 0, 0, 0};
 const char* PRESET_FILE = "presets.cfg";
-const char* MACRO_FILE = "macros.cfg";
+const char* MACRO_FILE = "quadrant_macros.cfg";
 
 // Auto mode macros. 1 macro "turn" = 1 full turn of the top fin.
 // If you want 1 turn to mean 1 motor shaft turn, change this to HALF_STEPS_PER_MOTOR_REV.
@@ -68,6 +68,18 @@ const int HALF_STEPS_PER_MACRO_TURN = HALF_STEPS_PER_FIN_REV;
 const int MACRO_STEPS = 8;           // Moves available in each macro
 const double MAX_MACRO_TURNS = 20.0;  // Largest amount for one move
 const int MACRO_PAUSE_MS = 250;       // Rest between moves before reversing
+const int LIGHT_SETTLE_MS = 3000;     // New light pattern must hold this long before motors move
+
+// Motor pairs: pair 0 = Motors 1+2, pair 1 = Motors 3+4
+// Camera quadrants: Q1 = top-left, Q2 = top-right, Q3 = bottom-left, Q4 = bottom-right
+//   Q1 -> top 2 fins of Motors 1+2      Q2 -> bottom 2 fins of Motors 1+2
+//   Q3 -> top 2 fins of Motors 3+4      Q4 -> bottom 2 fins of Motors 3+4
+const int PAIR_COUNT = 2;
+const int CONDITION_COUNT = 4;  // Bright/Dark combinations of a pair's two quadrants
+const char* CONDITION_NAMES[PAIR_COUNT][CONDITION_COUNT] = {
+    {"Q1 Bright + Q2 Bright", "Q1 Bright + Q2 Dark", "Q1 Dark + Q2 Bright", "Q1 Dark + Q2 Dark"},
+    {"Q3 Bright + Q4 Bright", "Q3 Bright + Q4 Dark", "Q3 Dark + Q4 Bright", "Q3 Dark + Q4 Dark"},
+};
 
 // Speed levels 1..10 -> delay between half-steps in microseconds (level 5 = original 5 ms)
 const int SPEED_DELAY_US[10] = {12000, 10000, 8000, 6500, 5000, 4000, 3500, 3000, 2500, 2000};
@@ -104,7 +116,8 @@ struct AutoConfig {
 };
 
 AutoConfig autoCfg;
-int lastCornerBand[MOTOR_COUNT] = {0, 0, 0, 0};
+int quadrantBand[4] = {0, 0, 0, 0};          // Last definite reading: 0 = unknown, 1 = dark, 3 = bright
+int lastPairCondition[PAIR_COUNT] = {-1, -1};  // Light pattern each pair last acted on
 
 // Presets storage (3 presets x 4 motors)
 long presets[3][MOTOR_COUNT] = {
@@ -113,12 +126,12 @@ long presets[3][MOTOR_COUNT] = {
     {HALF_STEPS_PER_FIN_REV / 2, HALF_STEPS_PER_FIN_REV / 2, HALF_STEPS_PER_FIN_REV / 2, HALF_STEPS_PER_FIN_REV / 2}
 };
 
-// Macros: [motor][0 = Bright, 1 = Dark][move number]
+// Macros: [motor pair][light condition][move number]
 struct MacroMove {
     int direction = -1;  // -1 = CCW, +1 = CW
     double turns = 0.0;  // 0 = this move is skipped
 };
-MacroMove macros[MOTOR_COUNT][2][MACRO_STEPS];
+MacroMove macros[PAIR_COUNT][CONDITION_COUNT][MACRO_STEPS];
 std::mutex macroMutex;  // Guards the macros table
 
 // Shared camera frame for GTK display
@@ -220,29 +233,35 @@ int speedToDelayUs(int level) {
     return SPEED_DELAY_US[level - 1];
 }
 
-// Queue up a motor's Bright (0) or Dark (1) macro. Returns false if busy or empty.
-bool startMacro(int idx, int condition) {
+bool isMotorBusy(int idx) {
+    std::lock_guard<std::mutex> lock(moveMutex[idx]);
+    return motors[idx].hasTarget || !motors[idx].macroQueue.empty() || motors[idx].jogDirection != 0;
+}
+
+// Run one light-condition macro on both motors of a pair. Returns false if busy or empty.
+bool startPairMacro(int pair, int condition) {
     std::deque<long> moves;
     {
         std::lock_guard<std::mutex> lock(macroMutex);
         for (int s = 0; s < MACRO_STEPS; s++) {
-            const MacroMove& m = macros[idx][condition][s];
+            const MacroMove& m = macros[pair][condition][s];
             long steps = std::lround(m.turns * HALF_STEPS_PER_MACRO_TURN);
             if (steps > 0) moves.push_back(m.direction * steps);
         }
     }
-    std::lock_guard<std::mutex> lock(moveMutex[idx]);
-    if (moves.empty() || motors[idx].hasTarget || !motors[idx].macroQueue.empty() ||
-        motors[idx].jogDirection != 0) {
-        return false;
-    }
-    motors[idx].macroQueue = moves;
-    return true;
-}
+    if (moves.empty()) return false;
 
-bool isMotorBusy(int idx) {
-    std::lock_guard<std::mutex> lock(moveMutex[idx]);
-    return motors[idx].hasTarget || !motors[idx].macroQueue.empty() || motors[idx].jogDirection != 0;
+    int first = pair * 2;
+    int second = first + 1;
+    std::scoped_lock lock(moveMutex[first], moveMutex[second]);
+    for (int idx : {first, second}) {
+        if (motors[idx].hasTarget || !motors[idx].macroQueue.empty() || motors[idx].jogDirection != 0) {
+            return false;
+        }
+    }
+    motors[first].macroQueue = moves;
+    motors[second].macroQueue = moves;
+    return true;
 }
 
 // Stop a running macro (leaves preset moves alone)
@@ -314,6 +333,31 @@ void motorWorkerThread(int idx) {
     releaseMotorCoil(idx);
 }
 
+// Decide whether a pair's light pattern has changed long enough to run its macro
+void updatePair(int pair, int condition, bool isAuto, int& pending,
+                std::chrono::steady_clock::time_point& pendingSince,
+                std::chrono::steady_clock::time_point now) {
+    if (!isAuto || condition < 0 || lastPairCondition[pair] < 0) {
+        lastPairCondition[pair] = condition;
+        pending = -1;
+        return;
+    }
+    if (condition == lastPairCondition[pair]) {
+        pending = -1;
+        return;
+    }
+    if (condition != pending) {
+        pending = condition;
+        pendingSince = now;
+        return;
+    }
+    if (now - pendingSince < std::chrono::milliseconds(LIGHT_SETTLE_MS)) return;
+    // Wait until both motors of the pair are free, then run the macro
+    if (isMotorBusy(pair * 2) || isMotorBusy(pair * 2 + 1)) return;
+    if (autoCfg.enabled) startPairMacro(pair, condition);
+    lastPairCondition[pair] = condition;
+    pending = -1;
+}
 // ============================================================================
 // 5. Camera Thread (4-Corner Brightness Detection & Overlay)
 // ============================================================================
@@ -323,7 +367,9 @@ void cameraWorkerThread() {
         fprintf(stderr, "Warning: Could not open camera %d.\n", CAMERA_INDEX);
     }
 
-    const char* cornerLabels[4] = {"M1 (TL)", "M2 (TR)", "M3 (BL)", "M4 (BR)"};
+    const char* cornerLabels[4] = {"Q1 M1+2 top", "Q2 M1+2 bot", "Q3 M3+4 top", "Q4 M3+4 bot"};
+    int pendingCondition[PAIR_COUNT] = {-1, -1};
+    std::chrono::steady_clock::time_point pendingSince[PAIR_COUNT];
 
     while (appRunning) {
         cv::Mat frame;
@@ -345,7 +391,7 @@ void cameraWorkerThread() {
         int bw = static_cast<int>(w * pct);
         int bh = static_cast<int>(h * pct);
 
-        // 4 Corner ROIs: 0=Top-Left (M1), 1=Top-Right (M2), 2=Bottom-Left (M3), 3=Bottom-Right (M4)
+        // 4 Corner ROIs: 0=Top-Left (Q1), 1=Top-Right (Q2), 2=Bottom-Left (Q3), 3=Bottom-Right (Q4)
         cv::Rect corners[4] = {
             cv::Rect(0, 0, bw, bh),
             cv::Rect(w - bw, 0, bw, bh),
@@ -373,18 +419,9 @@ void cameraWorkerThread() {
                 boxColor = cv::Scalar(50, 230, 80);   // Green = Bright
             }
 
-            if (isAuto && currentBand != 0) {
-                if (lastCornerBand[i] == 0) {
-                    lastCornerBand[i] = currentBand;
-                } else if (currentBand != lastCornerBand[i] && !isMotorBusy(i)) {
-                    // Light changed: run this motor's macro. If the motor is still busy,
-                    // we wait and check again once it finishes.
-                    if (autoCfg.enabled) startMacro(i, currentBand == 3 ? 0 : 1);
-                    lastCornerBand[i] = currentBand;
-                }
-            } else if (!isAuto) {
-                lastCornerBand[i] = currentBand;
-            }
+            // Yellow readings keep the last definite bright/dark value
+            if (currentBand != 0) quadrantBand[i] = currentBand;
+
             // Draw box and brightness readout on video preview
             cv::rectangle(frame, corners[i], boxColor, 2);
             char label[64];
@@ -393,6 +430,17 @@ void cameraWorkerThread() {
             int textX = (i % 2 == 0) ? 6 : (w - bw + 6);
             cv::putText(frame, label, cv::Point(textX, textY),
                         cv::FONT_HERSHEY_SIMPLEX, 0.5, boxColor, 2);
+        }
+        // Each motor pair acts on the combination of its two quadrants
+        for (int p = 0; p < PAIR_COUNT; p++) {
+            int topBand = quadrantBand[p * 2];         // Q1 or Q3
+            int bottomBand = quadrantBand[p * 2 + 1];  // Q2 or Q4
+            int condition = -1;
+            if (topBand != 0 && bottomBand != 0) {
+                condition = (topBand == 3 ? 0 : 2) + (bottomBand == 3 ? 0 : 1);
+            }
+            updatePair(p, condition, isAuto, pendingCondition[p], pendingSince[p],
+                       std::chrono::steady_clock::now());
         }
         // Convert BGR to RGB for GTK Pixbuf
         cv::Mat rgbFrame;
@@ -427,8 +475,8 @@ void saveMacrosToDisk() {
     std::ofstream out(MACRO_FILE);
     if (!out) return;
     std::lock_guard<std::mutex> lock(macroMutex);
-    for (int m = 0; m < MOTOR_COUNT; m++)
-        for (int c = 0; c < 2; c++)
+    for (int m = 0; m < PAIR_COUNT; m++)
+        for (int c = 0; c < CONDITION_COUNT; c++)
             for (int s = 0; s < MACRO_STEPS; s++)
                 out << macros[m][c][s].direction << " " << macros[m][c][s].turns << "\n";
 }
@@ -436,8 +484,8 @@ void loadMacrosFromDisk() {
     std::ifstream in(MACRO_FILE);
     if (!in) return;
     std::lock_guard<std::mutex> lock(macroMutex);
-    for (int m = 0; m < MOTOR_COUNT; m++)
-        for (int c = 0; c < 2; c++)
+    for (int m = 0; m < PAIR_COUNT; m++)
+        for (int c = 0; c < CONDITION_COUNT; c++)
             for (int s = 0; s < MACRO_STEPS; s++) {
                 int direction;
                 double turns;
@@ -530,7 +578,7 @@ void onAutoSpeedChanged(GtkRange* range, gpointer) {
 }
 // Macro editor callbacks
 struct MacroSlot {
-    int motorIdx;
+    int pairIdx;
     int condition;
     int step;
 };
@@ -538,7 +586,7 @@ void onMacroDirectionChanged(GtkComboBox* combo, gpointer userData) {
     auto* slot = static_cast<MacroSlot*>(userData);
     {
         std::lock_guard<std::mutex> lock(macroMutex);
-        macros[slot->motorIdx][slot->condition][slot->step].direction =
+        macros[slot->pairIdx][slot->condition][slot->step].direction =
             gtk_combo_box_get_active(combo) == 1 ? 1 : -1;
     }
     saveMacrosToDisk();
@@ -547,18 +595,19 @@ void onMacroTurnsChanged(GtkSpinButton* spin, gpointer userData) {
     auto* slot = static_cast<MacroSlot*>(userData);
     {
         std::lock_guard<std::mutex> lock(macroMutex);
-        macros[slot->motorIdx][slot->condition][slot->step].turns = gtk_spin_button_get_value(spin);
+        macros[slot->pairIdx][slot->condition][slot->step].turns = gtk_spin_button_get_value(spin);
     }
     saveMacrosToDisk();
 }
 void onTestMacroClicked(GtkWidget*, gpointer userData) {
     auto* slot = static_cast<MacroSlot*>(userData);
-    char msg[96];
-    const char* name = slot->condition == 0 ? "Bright" : "Dark";
-    if (startMacro(slot->motorIdx, slot->condition)) {
-        snprintf(msg, sizeof(msg), "Running Motor %d %s macro...", slot->motorIdx + 1, name);
+    char msg[128];
+    int motorA = slot->pairIdx * 2 + 1;
+    const char* name = CONDITION_NAMES[slot->pairIdx][slot->condition];
+    if (startPairMacro(slot->pairIdx, slot->condition)) {
+        snprintf(msg, sizeof(msg), "Running M%d+M%d: %s", motorA, motorA + 1, name);
     } else {
-        snprintf(msg, sizeof(msg), "Motor %d is busy or its %s macro is empty", slot->motorIdx + 1, name);
+        snprintf(msg, sizeof(msg), "M%d+M%d busy or macro empty", motorA, motorA + 1);
     }
     gtk_label_set_text(GTK_LABEL(statusLabel), msg);
 }
@@ -585,23 +634,26 @@ void addLabeledSlider(GtkWidget* box, const char* text, double min, double max, 
     gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), slider, FALSE, FALSE, 0);
 }
-// Builds one motor's macro sub-menu (Bright column and Dark column)
-GtkWidget* buildMacroPage(int motorIdx) {
+// Builds one motor pair's macro sub-menu (2 x 2 layout of the four light conditions)
+GtkWidget* buildMacroPage(int pairIdx) {
     GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    GtkWidget* columns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
-    gtk_container_set_border_width(GTK_CONTAINER(columns), 6);
-    gtk_box_set_homogeneous(GTK_BOX(columns), TRUE);
-    gtk_container_add(GTK_CONTAINER(scroll), columns);
-    for (int c = 0; c < 2; c++) {
+    GtkWidget* blocks = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(blocks), 18);
+    gtk_grid_set_column_spacing(GTK_GRID(blocks), 20);
+    gtk_grid_set_column_homogeneous(GTK_GRID(blocks), TRUE);
+    gtk_container_set_border_width(GTK_CONTAINER(blocks), 6);
+    gtk_container_add(GTK_CONTAINER(scroll), blocks);
+    for (int c = 0; c < CONDITION_COUNT; c++) {
         GtkWidget* grid = gtk_grid_new();
         gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
         gtk_grid_set_column_spacing(GTK_GRID(grid), 6);
-        GtkWidget* heading = gtk_label_new(c == 0 ? "When BRIGHT" : "When DARK");
+        GtkWidget* heading = gtk_label_new(CONDITION_NAMES[pairIdx][c]);
+        gtk_label_set_line_wrap(GTK_LABEL(heading), TRUE);
         gtk_style_context_add_class(gtk_widget_get_style_context(heading), "motor-title");
         GtkWidget* testBtn = gtk_button_new_with_label("Test");
         gtk_style_context_add_class(gtk_widget_get_style_context(testBtn), "preset-btn");
-        auto* testSlot = new MacroSlot{motorIdx, c, 0};
+        auto* testSlot = new MacroSlot{pairIdx, c, 0};
         g_signal_connect(testBtn, "clicked", G_CALLBACK(onTestMacroClicked), testSlot);
         gtk_grid_attach(GTK_GRID(grid), heading, 0, 0, 2, 1);
         gtk_grid_attach(GTK_GRID(grid), testBtn, 2, 0, 1, 1);
@@ -611,19 +663,19 @@ GtkWidget* buildMacroPage(int motorIdx) {
             GtkWidget* combo = gtk_combo_box_text_new();
             gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "CCW");
             gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "CW");
-            gtk_combo_box_set_active(GTK_COMBO_BOX(combo), macros[motorIdx][c][s].direction > 0 ? 1 : 0);
+            gtk_combo_box_set_active(GTK_COMBO_BOX(combo), macros[pairIdx][c][s].direction > 0 ? 1 : 0);
             GtkWidget* spin = gtk_spin_button_new_with_range(0.0, MAX_MACRO_TURNS, 0.25);
             gtk_spin_button_set_digits(GTK_SPIN_BUTTON(spin), 2);
-            gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), macros[motorIdx][c][s].turns);
+            gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), macros[pairIdx][c][s].turns);
             gtk_widget_set_hexpand(spin, TRUE);
-            auto* slot = new MacroSlot{motorIdx, c, s};
+            auto* slot = new MacroSlot{pairIdx, c, s};
             g_signal_connect(combo, "changed", G_CALLBACK(onMacroDirectionChanged), slot);
             g_signal_connect(spin, "value-changed", G_CALLBACK(onMacroTurnsChanged), slot);
             gtk_grid_attach(GTK_GRID(grid), gtk_label_new(name), 0, s + 1, 1, 1);
             gtk_grid_attach(GTK_GRID(grid), combo, 1, s + 1, 1, 1);
             gtk_grid_attach(GTK_GRID(grid), spin, 2, s + 1, 1, 1);
         }
-        gtk_box_pack_start(GTK_BOX(columns), grid, TRUE, TRUE, 0);
+        gtk_grid_attach(GTK_GRID(blocks), grid, c % 2, c / 2, 1, 1);
     }
     return scroll;
 }
@@ -815,19 +867,19 @@ int main(int argc, char* argv[]) {
     gtk_container_add(GTK_CONTAINER(settingsScroll), settingsBox);
     addLabeledSlider(settingsBox, "Auto Mode Speed (1 = slow, 10 = fast)",
                      1, 10, 1, DEFAULT_SPEED, G_CALLBACK(onAutoSpeedChanged));
-    addLabeledSlider(settingsBox, "Dark Threshold: at or below this runs the DARK macro",
+    addLabeledSlider(settingsBox, "Dark Threshold: at or below this a quadrant counts as DARK",
                      10, 240, 5, 100, G_CALLBACK(onLowThreshChanged));
-    addLabeledSlider(settingsBox, "Bright Threshold: at or above this runs the BRIGHT macro",
+    addLabeledSlider(settingsBox, "Bright Threshold: at or above this a quadrant counts as BRIGHT",
                      15, 250, 5, 150, G_CALLBACK(onHighThreshChanged));
     addLabeledSlider(settingsBox, "Sensor Box Size: % of camera picture used per corner",
                      10, 45, 5, 25, G_CALLBACK(onBoxSizeChanged));
     gtk_box_pack_start(GTK_BOX(autoPage), settingsScroll, TRUE, TRUE, 0);
-    // Auto mode sub-menus: camera settings + one macro page per motor
+    // Auto mode sub-menus: camera settings + one macro page per motor pair
     GtkWidget* autoNotebook = gtk_notebook_new();
     gtk_notebook_append_page(GTK_NOTEBOOK(autoNotebook), autoPage, gtk_label_new("Camera & Sliders"));
-    for (int i = 0; i < MOTOR_COUNT; i++) {
-        char tabName[24];
-        snprintf(tabName, sizeof(tabName), "M%d Macro", i + 1);
+    for (int i = 0; i < PAIR_COUNT; i++) {
+        char tabName[32];
+        snprintf(tabName, sizeof(tabName), "M%d+M%d Macros", i * 2 + 1, i * 2 + 2);
         gtk_notebook_append_page(GTK_NOTEBOOK(autoNotebook), buildMacroPage(i), gtk_label_new(tabName));
     }
     gtk_notebook_append_page(GTK_NOTEBOOK(notebook), autoNotebook, gtk_label_new("Camera & Auto Mode"));
